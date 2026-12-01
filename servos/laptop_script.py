@@ -20,6 +20,8 @@ except Exception as e:
 client.loop_start()
 
 xrt.init()
+trig_down = False
+t0 = time.time()
 try:
     while True:
         r = xrt.get_right_trigger()
