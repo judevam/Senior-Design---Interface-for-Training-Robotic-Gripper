@@ -90,3 +90,4 @@ Before running the main teleoperation loop, tension the tendon cables and record
   - `BROKER_IP`: Your host laptop's local IP address
 3. Click **Run** (or press `F5`) in Thonny to execute `main.py` on the ESP32.
 4. Once connected to Wi-Fi and the MQTT broker, moving the PICO 4 controllers and pulling the triggers will proportionally actuate the servos on the robotic gripper.
+5. If running the ESP32 wirelessly from the computer is desired, load `main.py`, `set_zero.py`, and the `.json` file onto the ESP32, and ensure that `main.py` runs on boot.
