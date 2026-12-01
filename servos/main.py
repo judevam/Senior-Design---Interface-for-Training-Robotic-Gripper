@@ -1,40 +1,111 @@
-# main.py - PICO controller -> MQTT -> 3x STS3215 bus servos
+print("main.py VERSION: analog-1")
+# Joystick DOWN -> servo 1, Trigger -> servo 2, Squeeze -> servo 3: absolute position 0..LIMIT_DEG
+# Joystick left/right -> thumb swivel micro servo on D19
+# Requires zero.json on the board (run set_zero.py with fingers open).
 import network, json, time
-from machine import reset
+from machine import Pin, PWM, reset
 from umqtt.simple import MQTTClient
-from sts import STSBus
+from sts import STSBus, SYNC_WRITE, BROADCAST, REG_ACC
 
 # ================= CONFIG =================
-SSID, PASSWORD = "Tufts_Robot", "Jumbos1852!"
-BROKER_IP = "10.247.137.84"            # ip -4 addr show wlan0
+SSID, PASSWORD = "Tufts_Wireless", ""
+BROKER_IP = "LAPTOP_IP"
 
-IDS = [1, 2, 3]                    # 1 = trigger, 2 = squeeze, 3 = joystick Y
+IDS = [1, 2, 3]                        # 1 = joystick down, 2 = trigger, 3 = squeeze
+LIMIT_DEG = {1: 250, 2: 250, 3: 250}   # angle at full input
+SIGN = {1: 1, 2: 1, 3: 1}              # +1 = spooling increases position
 
-# Travel in degrees from servo center (2048). KEEP SMALL until you've checked
-# the spools/cables. Negative is one direction, positive the other.
-# Servo 1 and 2: 0 (released) -> max (fully pressed)
-# Servo 3: joystick down -> min, joystick up -> max
-LIMITS = {
-    1: (0, 90),
-    2: (0, 90),
-    3: (-45, 45),
-}
-REST_DEG = {1: 0, 2: 0, 3: 0}      # where servos go on start / timeout
+TRACK_SPEED = 1600                     # steps/s while following the input
+RETURN_SPEED = 1200                     # steps/s when returning to zero after a timeout
+ACC = 30
 
-SPEED = 2000                       # steps/s (4096 = 1 rev/s). Lower for gentler moves
-ACC = 50                           # 0-254
+IN_DEAD = 0.05                         # trigger/squeeze dead zone
+STICK_DEAD = 0.15                      # joystick dead zone
+SMOOTH = 0.5                           # higher = more responsive, lower = smoother
+MIN_DELTA = 6                          # steps; ignore smaller goal changes
 
-IN_DEAD = 0.05                     # analog dead zone (trigger/squeeze)
-STICK_DEAD = 0.15                  # joystick dead zone
-SMOOTH = 0.4                       # 0..1, higher = more responsive, lower = smoother
-SEND_HZ = 30                       # servo command rate
-MIN_DELTA = 4                      # steps; ignore smaller changes (reduces jitter)
-TIMEOUT_MS = 500                   # laptop silent -> go to rest pose
+THUMB_PIN = 19
+THUMB_CENTER = 90
+THUMB_RANGE = 60
+THUMB_MIN, THUMB_MAX = THUMB_CENTER - THUMB_RANGE, THUMB_CENTER + THUMB_RANGE
+THUMB_RATE = 90                        # deg/s at full deflection
+THUMB_SIGN = -1                         # -1 reverses left/right
+
+SEND_HZ = 30
+TIMEOUT_MS = 800
+KEEPALIVE_MS = 150
+PING_MS = 10000
+STALE_MS = 400
+REARM_MS = 200
 # ==========================================
+
+REG_MODE = 33
+REG_SPEED = 46
+MASK = 0x3FFFFFFF
+HALF = 0x20000000
+STEPS = 4096 / 360
+
+# ---------- Servos FIRST ----------
+bus = STSBus(uart_id=2, tx=17, rx=16)
+
+class MicroServo:
+    def __init__(self, pin, min_us=500, max_us=2400):
+        self.pwm = PWM(Pin(pin), freq=50)
+        self.min_us, self.max_us = min_us, max_us
+    def angle(self, deg):
+        deg = max(0, min(180, deg))
+        us = self.min_us + (self.max_us - self.min_us) * deg / 180
+        self.pwm.duty_u16(int(us * 65535 / 20000))
+    def off(self):
+        self.pwm.duty_u16(0)
+
+thumb = MicroServo(THUMB_PIN)
+thumb_deg = THUMB_CENTER
+thumb.angle(thumb_deg)
+
+def clamp(x, lo, hi):
+    return lo if x < lo else hi if x > hi else x
+
+def send_goals(goals, speeds):
+    params = bytearray([REG_ACC, 7])
+    for sid, g, sp in zip(IDS, goals, speeds):
+        params.append(sid)
+        params += bus._move_data(g, sp, ACC)
+    bus._send(bus._packet(BROADCAST, SYNC_WRITE, params))
+    time.sleep_ms(1)
+
+# ---- load and validate the zero points ----
+try:
+    zero_raw = json.load(open("zero.json"))
+    ZERO = {sid: int(zero_raw[str(sid)]) for sid in IDS}
+except Exception as e:
+    print("NO zero.json (", e, ") - run set_zero.py first. Servos not enabled.")
+    raise SystemExit
+
+TRAVEL = {sid: int(SIGN[sid] * LIMIT_DEG[sid] * STEPS) for sid in IDS}
+for sid in IDS:
+    far = ZERO[sid] + TRAVEL[sid]
+    if far < 0 or far > 4095:
+        print("Servo", sid, "travel crosses the 0/4095 wrap (zero", ZERO[sid],
+              "-> far", far, "). Re-run set_zero.py or lower LIMIT_DEG. Stopping.")
+        raise SystemExit
+
+for sid in IDS:
+    print("Servo", sid, "OK" if bus.ping(sid) else "NOT FOUND")
+    bus.write(sid, REG_SPEED, [0, 0])
+    bus.write(sid, REG_MODE, [0])
+    bus.torque(sid, True)
+zero_goals = [ZERO[s] for s in IDS]
+send_goals(zero_goals, [200] * len(IDS))
+print("Going to zero:", ZERO)
 
 # ---------- Wi-Fi ----------
 wlan = network.WLAN(network.STA_IF)
 wlan.active(True)
+try:
+    wlan.config(pm=network.WLAN.PM_NONE)
+except Exception as e:
+    print("power save not changed:", e)
 wlan.connect(SSID, PASSWORD)
 t0 = time.ticks_ms()
 while not wlan.isconnected():
@@ -43,53 +114,52 @@ while not wlan.isconnected():
     time.sleep(0.1)
 print("Wi-Fi OK", wlan.ifconfig())
 
-# ---------- Servos ----------
-bus = STSBus(uart_id=2, tx=17, rx=16)
+# ---------- Inputs -> 0..1 amount ----------
+inputs = {"r": 0.0, "g": 0.0, "y": 0.0, "x": 0.0}
 
-def deg_to_pos(deg):
-    return int(2048 + deg * 4096 / 360)
+def amount(v, dead):
+    v = clamp(v, 0.0, 1.0)
+    return 0.0 if v < dead else (v - dead) / (1 - dead)
 
-def clamp(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
+def amounts():
+    return [amount(-inputs["y"], STICK_DEAD),   # joystick down (up gives 0)
+            amount(inputs["r"], IN_DEAD),       # trigger
+            amount(inputs["g"], IN_DEAD)]       # squeeze
 
-for sid in IDS:
-    print("Servo", sid, "OK" if bus.ping(sid) else "NOT FOUND")
-
-rest_pos = [deg_to_pos(REST_DEG[s]) for s in IDS]
-bus.sync_move(IDS, rest_pos, 800, 30)       # slow move to rest at startup
-time.sleep(1.5)
-
-# ---------- Input -> target angle ----------
-inputs = {"r": 0.0, "g": 0.0, "y": 0.0}
-
-def analog_to_unit(x):
-    x = clamp(x, 0.0, 1.0)
-    return 0.0 if x < IN_DEAD else (x - IN_DEAD) / (1 - IN_DEAD)
-
-def stick_to_unit(y):                        # -1..1 with deadband
-    if abs(y) < STICK_DEAD:
+def thumb_rate(x):
+    if abs(x) < STICK_DEAD:
         return 0.0
-    s = (abs(y) - STICK_DEAD) / (1 - STICK_DEAD)
-    return s if y > 0 else -s
-
-def target_deg():
-    lo1, hi1 = LIMITS[1]; lo2, hi2 = LIMITS[2]; lo3, hi3 = LIMITS[3]
-    d1 = lo1 + analog_to_unit(inputs["r"]) * (hi1 - lo1)
-    d2 = lo2 + analog_to_unit(inputs["g"]) * (hi2 - lo2)
-    u = (stick_to_unit(inputs["y"]) + 1) / 2          # 0..1, 0.5 = stick centered
-    d3 = lo3 + u * (hi3 - lo3)
-    return [d1, d2, d3]
+    u = (abs(x) - STICK_DEAD) / (1 - STICK_DEAD)
+    r = u * THUMB_RATE * THUMB_SIGN
+    return r if x > 0 else -r
 
 # ---------- MQTT ----------
 last_msg_ms = time.ticks_ms()
+min_skew = None
+lag_ms = 0
+stale_count = 0
+last_report = time.ticks_ms()
 
 def on_msg(topic, msg):
-    global last_msg_ms
+    global last_msg_ms, min_skew, lag_ms, stale_count
     try:
         c = json.loads(msg)
+        if "t" in c:
+            skew = (time.ticks_ms() - int(c["t"])) & MASK
+            if min_skew is None:
+                min_skew = skew
+            d = (skew - min_skew) & MASK
+            if d > HALF:
+                min_skew = skew
+                d = 0
+            lag_ms = d
+            if lag_ms > STALE_MS:
+                stale_count += 1
+                return
         inputs["r"] = float(c["r"])
         inputs["g"] = float(c["g"])
         inputs["y"] = float(c["y"])
+        inputs["x"] = float(c.get("x", 0.0))
         last_msg_ms = time.ticks_ms()
     except Exception as e:
         print("bad msg:", e)
@@ -102,42 +172,96 @@ print("MQTT OK")
 
 # ---------- Main loop ----------
 period_ms = 1000 // SEND_HZ
-smooth = list(REST_DEG[s] for s in IDS)      # filtered angles (deg)
-last_sent = list(rest_pos)
-at_rest = True
+smooth = [0.0] * len(IDS)
+last_goals = list(zero_goals)
+last_speed = 200
+last_tx_ms = time.ticks_ms()
+last_loop = time.ticks_ms()
+last_ping = time.ticks_ms()
+stalled = True
+rearm_at = None
+was_active = False
 
 try:
     while True:
         start = time.ticks_ms()
+        dt = clamp(time.ticks_diff(start, last_loop) / 1000, 0.0, 0.1)
+        last_loop = start
+
+        if time.ticks_diff(start, last_ping) >= PING_MS:
+            last_ping = start
+            try:
+                client.ping()
+            except OSError:
+                print("ping failed - resetting")
+                send_goals(zero_goals, [RETURN_SPEED] * len(IDS))
+                reset()
+
         try:
-            client.check_msg()
+            for _ in range(50):
+                client.check_msg()
         except OSError:
+            print("MQTT connection lost - resetting")
+            send_goals(zero_goals, [RETURN_SPEED] * len(IDS))
             reset()
 
-        timed_out = time.ticks_diff(start, last_msg_ms) > TIMEOUT_MS
-        if timed_out:
-            goal = [REST_DEG[s] for s in IDS]
+        alive = time.ticks_diff(start, last_msg_ms) <= TIMEOUT_MS
+        if not alive:
+            stalled = True
+            rearm_at = None
+        elif stalled:
+            if rearm_at is None:
+                rearm_at = time.ticks_add(start, REARM_MS)
+            elif time.ticks_diff(start, rearm_at) >= 0:
+                stalled = False
+                rearm_at = None
+        active = alive and not stalled
+        if active != was_active:
+            print("ACTIVE" if active else "INACTIVE (-> zero)", "lag", lag_ms, "ms")
+            was_active = active
+
+        if active:
+            target = amounts()
+            speed = TRACK_SPEED
+            for i in range(len(IDS)):
+                smooth[i] += SMOOTH * (target[i] - smooth[i])
         else:
-            goal = target_deg()
+            smooth = [0.0] * len(IDS)
+            speed = RETURN_SPEED
 
-        # Smooth, then clamp to limits (safety)
-        for i, sid in enumerate(IDS):
-            smooth[i] += SMOOTH * (goal[i] - smooth[i])
-            lo, hi = LIMITS[sid]
-            smooth[i] = clamp(smooth[i], lo, hi)
+        goals = [ZERO[sid] + int(smooth[i] * TRAVEL[sid]) for i, sid in enumerate(IDS)]
 
-        pos = [deg_to_pos(d) for d in smooth]
+        moved = any(abs(goals[i] - last_goals[i]) >= MIN_DELTA for i in range(len(IDS)))
+        if moved or speed != last_speed or time.ticks_diff(start, last_tx_ms) >= KEEPALIVE_MS:
+            send_goals(goals, [speed] * len(IDS))
+            last_goals, last_speed = goals, speed
+            last_tx_ms = start
 
-        # Only send if something moved enough
-        if any(abs(pos[i] - last_sent[i]) >= MIN_DELTA for i in range(3)):
-            bus.sync_move(IDS, pos, SPEED, ACC)
-            last_sent = pos
+        if active:
+            thumb_deg = clamp(thumb_deg + thumb_rate(inputs["x"]) * dt,
+                              THUMB_MIN, THUMB_MAX)
+            thumb.angle(thumb_deg)
+
+        if time.ticks_diff(start, last_report) >= 2000:
+            last_report = start
+            print("deg:", [int(a * LIMIT_DEG[s]) for a, s in zip(smooth, IDS)],
+                  "thumb:", int(thumb_deg))
+            if stale_count or lag_ms > 100:
+                print("lag %d ms, stale dropped: %d" % (lag_ms, stale_count))
 
         elapsed = time.ticks_diff(time.ticks_ms(), start)
         if elapsed < period_ms:
             time.sleep_ms(period_ms - elapsed)
 
 except KeyboardInterrupt:
-    for sid in IDS:
-        bus.torque(sid, False)
-    print("Stopped, torque off.")
+    pass
+finally:
+    try:
+        send_goals(zero_goals, [300] * len(IDS))
+        time.sleep(2)
+        for sid in IDS:
+            bus.torque(sid, False)
+    except Exception:
+        pass
+    thumb.off()
+    print("Stopped, returned to zero, torque off.")
