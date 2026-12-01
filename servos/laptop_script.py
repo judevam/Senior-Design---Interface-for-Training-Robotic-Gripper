@@ -1,4 +1,5 @@
-import time, json
+
+import time, json, socket
 import xrobotoolkit_sdk as xrt
 import paho.mqtt.client as mqtt
 
@@ -12,6 +13,10 @@ try:
 except AttributeError:
     client = mqtt.Client()
 client.connect("localhost", 1883)
+try:
+    client.socket().setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+except Exception as e:
+    print("TCP_NODELAY not set:", e)
 client.loop_start()
 
 xrt.init()
@@ -20,8 +25,12 @@ try:
         r = xrt.get_right_trigger()
         g = squeeze_fn()
         x, y = xrt.get_right_axis()
-        client.publish("gripper/cmd", json.dumps({"r": r, "g": g, "y": y}))
-        time.sleep(1/50)
+        t = int(time.monotonic() * 1000) & 0x3FFFFFFF
+        client.publish("gripper/cmd",
+                       json.dumps({"r": r, "g": g, "y": y, "x": x, "t": t}))
+        time.sleep(1/30)
 finally:
-    client.publish("gripper/cmd", json.dumps({"r": 0, "g": 0, "y": 0}))
+    client.publish("gripper/cmd",
+                   json.dumps({"r": 0, "g": 0, "y": 0, "x": 0,
+                               "t": int(time.monotonic() * 1000) & 0x3FFFFFFF}))
     xrt.close()
