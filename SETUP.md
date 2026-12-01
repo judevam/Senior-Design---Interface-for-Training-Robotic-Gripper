@@ -7,8 +7,8 @@ This guide covers setting up the host environment, VR headset streaming pipeline
 ## 1. Prerequisites & Software Installation
 
 ### Host Operating System (CachyOS / Arch-based vs. Ubuntu)
-* **If your host machine runs CachyOS (or another non-Ubuntu Linux distro):** You must run the XR Robotics service inside an Ubuntu 22.04 container via **Distrobox**, as the precompiled binaries and dependencies target Ubuntu.
-* **If your host machine already runs Ubuntu 22.04 natively:** You can skip all `distrobox enter xr` steps below and run the commands directly in your standard terminal.
+- **If your host machine runs CachyOS (or another non-Ubuntu Linux distro):** You must run the XR Robotics service inside an Ubuntu 22.04 container via **Distrobox**, as the precompiled binaries and dependencies target Ubuntu.
+- **If your host machine already runs Ubuntu 22.04 natively:** You can skip all `distrobox enter xr` steps below and run the commands directly in your standard terminal.
 
 ### XR Robotics Repositories
 Ensure the following repositories and applications from the official [XR-Robotics GitHub organization](https://github.com/XR-Robotics) are installed on your host machine/container and PICO 4 Ultra:
@@ -62,22 +62,31 @@ Confirm that `which python` outputs `~/xr310/bin/python`.
 3. Launch the **XR Robotics Toolkit** app on the PICO 4.
 4. **Top Right (`PC Service` field):** Enter your host laptop's local IP address.
 5. **Bottom Left (Tracking & Streaming toggles):** Ensure all of the following are selected:
-   * **Head** tracking
-   * **Controller** tracking
-   * **Hand** tracking
-   * **Send Data**
-   * **Control**
+  - **Head** tracking
+  - **Controller** tracking
+  - **Hand** tracking
+  - **Send Data**
+  - **Control**
 6. **Bottom Right (Status indicator):** Confirm that the status displays **PC Connection Established**.
 
 ---
 
-## 4. ESP32 Firmware Setup & Execution
+## 4. Servo Zero-Position Calibration
+
+Before running the main teleoperation loop, tension the tendon cables and record the resting zero positions of the servo motors:
 
 1. Connect your **Cytron Robo ESP32** to your laptop via USB and open **Thonny**.
-2. Open `main.py` in the Thonny editor.
-3. Update the network and MQTT broker configuration variables at the top of `main.py` to match your current setup:
-   * `SSID`: Your Wi-Fi network name (must match the laptop and PICO 4)
-   * `PASSWORD`: Your Wi-Fi password
-   * `BROKER_IP`: Your host laptop's local IP address
-4. Click **Run** (or press `F5`) in Thonny to execute `main.py` on the ESP32.
-5. Once connected to Wi-Fi and the MQTT broker, moving the PICO 4 controllers and pulling the triggers will proportionally actuate the servos on the robotic gripper.
+2. Open and run `spool_adjust.py` to adjust the spools until there is no slack on the string while keeping the fingers at their natural resting position.
+3. Open and run `set_zero.py` to save the current positions of the servo motors as the zero position. This will save the locations as a `.json` file.
+
+---
+
+## 5. ESP32 Firmware Setup & Execution
+
+1. Open `main.py` in the **Thonny** editor.
+2. Update the network and MQTT broker configuration variables at the top of `main.py` to match your current setup:
+  - `SSID`: Your Wi-Fi network name (must match the laptop and PICO 4)
+  - `PASSWORD`: Your Wi-Fi password
+  - `BROKER_IP`: Your host laptop's local IP address
+3. Click **Run** (or press `F5`) in Thonny to execute `main.py` on the ESP32.
+4. Once connected to Wi-Fi and the MQTT broker, moving the PICO 4 controllers and pulling the triggers will proportionally actuate the servos on the robotic gripper.
