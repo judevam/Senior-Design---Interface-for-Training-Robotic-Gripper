@@ -1,9 +1,10 @@
-print("main.py VERSION: analog-speedmodes-1")
+print("main.py VERSION: analog-thumbsteps-1")
 # main.py - PICO controller -> MQTT -> 3x STS3215 (position mode) + thumb micro servo
 #   Joystick DOWN  -> servo 1 absolute position, 0..LIMIT_DEG (up does nothing)
 #   Trigger        -> servo 2 absolute position, 0..LIMIT_DEG
 #   Squeeze        -> servo 3 absolute position, 0..LIMIT_DEG
-#   Joystick left/right -> thumb swivel micro servo on D19 (+/- THUMB_RANGE)
+#   Joystick RIGHT flick -> thumb one step toward 60, LEFT flick -> one step toward 120
+#   Thumb positions: 60 <-> 90 (center) <-> 120. Flicking past an end does nothing.
 #   Button A -> slow profile (default), Button B -> fast profile
 # Run set_zero.py first (fingers open). Requires zero.json on the board.
 import network, json, time
@@ -27,18 +28,20 @@ PROFILES = {
 DEFAULT_PROFILE = "A"
 
 IN_DEAD = 0.05                     # trigger/squeeze dead zone
-STICK_DEAD = 0.15                  # joystick dead zone (spool and thumb)
+STICK_DEAD = 0.15                  # joystick dead zone (servo 1)
 SMOOTH_TAU_MS = 20                 # input filter time constant. Lower = less lag, more jitter
 MIN_DELTA = 4                      # steps; ignore smaller goal changes (reduces jitter)
 
+# ---- thumb swivel: 3 fixed positions ----
 THUMB_PIN = 19
-THUMB_CENTER = 90
-THUMB_RANGE = 60
-THUMB_MIN, THUMB_MAX = THUMB_CENTER - THUMB_RANGE, THUMB_CENTER + THUMB_RANGE
-THUMB_RATE = 90                    # deg/s at full deflection
-THUMB_SIGN = -1
+THUMB_POSITIONS = [60, 88, 110]    # index 0 = right end, 1 = center, 2 = left end
+THUMB_START_INDEX = 1              # start at 90
+THUMB_FLICK_ON = 0.6               # |x| above this = a flick
+THUMB_FLICK_OFF = 0.3              # |x| must drop below this before the next flick counts
+THUMB_SPEED = 400                  # deg/s the thumb moves between positions (instant = 10000)
+THUMB_FLIP = False                 # True swaps which side moves toward 60 vs 120
 
-LOOP_HZ = 100                      # control loop rate (was 30)
+LOOP_HZ = 100                      # control loop rate
 TIMEOUT_MS = 800                   # no fresh message this long -> back to zero
 KEEPALIVE_MS = 150                 # servo command resend interval
 PING_MS = 10000                    # MQTT ping interval
@@ -68,8 +71,10 @@ class MicroServo:
         self.pwm.duty_u16(0)
 
 thumb = MicroServo(THUMB_PIN)
-thumb_deg = THUMB_CENTER
+thumb_index = THUMB_START_INDEX
+thumb_deg = float(THUMB_POSITIONS[thumb_index])     # where the servo is commanded now
 thumb.angle(thumb_deg)
+flick_armed = False                # becomes True once the stick returns near center
 
 def clamp(x, lo, hi):
     return lo if x < lo else hi if x > hi else x
@@ -135,12 +140,19 @@ def amounts():
             amount(inputs["r"], IN_DEAD),       # trigger
             amount(inputs["g"], IN_DEAD)]       # squeeze
 
-def thumb_rate(x):
-    if abs(x) < STICK_DEAD:
-        return 0.0
-    u = (abs(x) - STICK_DEAD) / (1 - STICK_DEAD)
-    r = u * THUMB_RATE * THUMB_SIGN
-    return r if x > 0 else -r
+def thumb_flick(x):
+    """Edge-detect a left/right flick. Returns -1 (right), +1 (left) or 0."""
+    global flick_armed
+    if abs(x) < THUMB_FLICK_OFF:
+        flick_armed = True
+        return 0
+    if flick_armed and abs(x) > THUMB_FLICK_ON:
+        flick_armed = False
+        right = x > 0
+        if THUMB_FLIP:
+            right = not right
+        return -1 if right else 1       # right -> toward 60 (lower index), left -> toward 120
+    return 0
 
 # ---------- MQTT ----------
 last_msg_ms = time.ticks_ms()
@@ -267,10 +279,20 @@ try:
             last_goals, last_cfg = goals, (speed, acc)
             last_tx_ms = start
 
+        # Thumb: flick left/right steps between fixed positions; ends do nothing
         if active:
-            thumb_deg = clamp(thumb_deg + thumb_rate(inputs["x"]) * dt,
-                              THUMB_MIN, THUMB_MAX)
+            step = thumb_flick(inputs["x"])
+            if step:
+                new_index = clamp(thumb_index + step, 0, len(THUMB_POSITIONS) - 1)
+                if new_index != thumb_index:
+                    thumb_index = new_index
+                    print("THUMB ->", THUMB_POSITIONS[thumb_index])
+            goal_deg = THUMB_POSITIONS[thumb_index]
+            max_move = THUMB_SPEED * dt
+            thumb_deg += clamp(goal_deg - thumb_deg, -max_move, max_move)
             thumb.angle(thumb_deg)
+        else:
+            flick_armed = False          # stick must return near center before a flick counts
 
         if time.ticks_diff(start, last_report) >= 2000:
             last_report = start
