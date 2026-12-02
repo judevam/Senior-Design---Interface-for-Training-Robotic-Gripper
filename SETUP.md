@@ -91,3 +91,16 @@ Before running the main teleoperation loop, tension the tendon cables and record
 3. Click **Run** (or press `F5`) in Thonny to execute `main.py` on the ESP32.
 4. Once connected to Wi-Fi and the MQTT broker, moving the PICO 4 controllers and pulling the triggers will proportionally actuate the servos on the robotic gripper.
 5. If running the ESP32 wirelessly from the computer is desired, load `main.py`, `set_zero.py`, and the `.json` file onto the ESP32, and ensure that `main.py` runs on boot.
+
+---
+
+## 6. How to Use & Controller Mapping
+
+All controller inputs map **analog inputs directly to absolute servo positions**—meaning the amount a finger retracts is directly proportional to how far you press or pull the corresponding trigger or joystick.
+
+| PICO 4 Controller Input | Gripper Action | Behavior |
+| :--- | :--- | :--- |
+| **Joystick (Pull Down)** | **Thumb Flexion (Retract)** | Pull down proportionally to curl/retract the thumb; release to return to resting position. |
+| **Joystick (Left / Right)** | **Thumb Swivel (Abduction)** | Toggle left or right to proportionally swivel the thumb base's presets (left, center, right). |
+| **Index Trigger** | **Index Finger Flexion** | Squeeze proportionally to retract the index finger; release to extend. |
+| **Grip Trigger (Middle Finger)** | **Third Finger Flexion** | Squeeze proportionally to retract the third finger; release to extend. |
