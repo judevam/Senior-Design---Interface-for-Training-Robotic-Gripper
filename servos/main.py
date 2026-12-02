@@ -1,11 +1,12 @@
-print("main.py VERSION: analog-thumbsteps-1")
+print("main.py VERSION: analog-thumbsteps-state-rec-2")
 # main.py - PICO controller -> MQTT -> 3x STS3215 (position mode) + thumb micro servo
 #   Joystick DOWN  -> servo 1 absolute position, 0..LIMIT_DEG (up does nothing)
 #   Trigger        -> servo 2 absolute position, 0..LIMIT_DEG
 #   Squeeze        -> servo 3 absolute position, 0..LIMIT_DEG
 #   Joystick RIGHT flick -> thumb one step toward 60, LEFT flick -> one step toward 120
-#   Thumb positions: 60 <-> 90 (center) <-> 120. Flicking past an end does nothing.
 #   Button A -> slow profile (default), Button B -> fast profile
+#   Publishes actual servo positions on gripper/state for the logger.
+#   Prints recording status and latency summary from the laptop (gripper/rec).
 # Run set_zero.py first (fingers open). Requires zero.json on the board.
 import network, json, time
 from machine import Pin, PWM, reset
@@ -17,37 +18,36 @@ SSID, PASSWORD = "Tufts_Wireless", ""
 BROKER_IP = "10.243.86.150"
 
 IDS = [1, 2, 3]                    # 1 = joystick down, 2 = trigger, 3 = squeeze
-LIMIT_DEG = {1: 250, 2: 250, 3: 250}   # angle at full input
-SIGN = {1: 1, 2: 1, 3: 1}          # +1 = spooling increases position
+LIMIT_DEG = {1: 250, 2: 250, 3: 250}
+SIGN = {1: 1, 2: 1, 3: 1}
 
-# Speed profiles: A = slow (default), B = fast
 PROFILES = {
     "A": {"track": 1600, "return": 1400, "acc": 150},
     "B": {"track": 4000, "return": 2000, "acc": 254},
 }
 DEFAULT_PROFILE = "A"
 
-IN_DEAD = 0.05                     # trigger/squeeze dead zone
-STICK_DEAD = 0.15                  # joystick dead zone (servo 1)
-SMOOTH_TAU_MS = 20                 # input filter time constant. Lower = less lag, more jitter
-MIN_DELTA = 4                      # steps; ignore smaller goal changes (reduces jitter)
+IN_DEAD = 0.05
+STICK_DEAD = 0.15
+SMOOTH_TAU_MS = 20
+MIN_DELTA = 4
 
-# ---- thumb swivel: 3 fixed positions ----
 THUMB_PIN = 19
-THUMB_POSITIONS = [60, 88, 110]    # index 0 = right end, 1 = center, 2 = left end
-THUMB_START_INDEX = 1              # start at 90
-THUMB_FLICK_ON = 0.6               # |x| above this = a flick
-THUMB_FLICK_OFF = 0.3              # |x| must drop below this before the next flick counts
-THUMB_SPEED = 400                  # deg/s the thumb moves between positions (instant = 10000)
-THUMB_FLIP = False                 # True swaps which side moves toward 60 vs 120
+THUMB_POSITIONS = [60, 90, 120]
+THUMB_START_INDEX = 1
+THUMB_FLICK_ON = 0.6
+THUMB_FLICK_OFF = 0.3
+THUMB_SPEED = 400
+THUMB_FLIP = False
 
-LOOP_HZ = 100                      # control loop rate
-TIMEOUT_MS = 800                   # no fresh message this long -> back to zero
-KEEPALIVE_MS = 150                 # servo command resend interval
-PING_MS = 10000                    # MQTT ping interval
+LOOP_HZ = 100
+TIMEOUT_MS = 800
+KEEPALIVE_MS = 150
+PING_MS = 10000
+STATE_MS = 50                      # servo state publish interval (20 Hz). Raise to 100 if control feels less smooth
 
-STALE_MS = 400                     # drop messages later than this vs. best seen
-REARM_MS = 200                     # fresh stream required before re-enabling after a timeout
+STALE_MS = 400
+REARM_MS = 200
 # ==========================================
 
 REG_MODE = 33
@@ -72,9 +72,9 @@ class MicroServo:
 
 thumb = MicroServo(THUMB_PIN)
 thumb_index = THUMB_START_INDEX
-thumb_deg = float(THUMB_POSITIONS[thumb_index])     # where the servo is commanded now
+thumb_deg = float(THUMB_POSITIONS[thumb_index])
 thumb.angle(thumb_deg)
-flick_armed = False                # becomes True once the stick returns near center
+flick_armed = False
 
 def clamp(x, lo, hi):
     return lo if x < lo else hi if x > hi else x
@@ -127,7 +127,7 @@ while not wlan.isconnected():
     time.sleep(0.1)
 print("Wi-Fi OK", wlan.ifconfig())
 
-# ---------- Inputs -> 0..1 amount ----------
+# ---------- Inputs ----------
 inputs = {"r": 0.0, "g": 0.0, "y": 0.0, "x": 0.0, "a": 0, "b": 0}
 profile = DEFAULT_PROFILE
 
@@ -136,12 +136,11 @@ def amount(v, dead):
     return 0.0 if v < dead else (v - dead) / (1 - dead)
 
 def amounts():
-    return [amount(-inputs["y"], STICK_DEAD),   # joystick down (up gives 0)
-            amount(inputs["r"], IN_DEAD),       # trigger
-            amount(inputs["g"], IN_DEAD)]       # squeeze
+    return [amount(-inputs["y"], STICK_DEAD),
+            amount(inputs["r"], IN_DEAD),
+            amount(inputs["g"], IN_DEAD)]
 
 def thumb_flick(x):
-    """Edge-detect a left/right flick. Returns -1 (right), +1 (left) or 0."""
     global flick_armed
     if abs(x) < THUMB_FLICK_OFF:
         flick_armed = True
@@ -151,7 +150,7 @@ def thumb_flick(x):
         right = x > 0
         if THUMB_FLIP:
             right = not right
-        return -1 if right else 1       # right -> toward 60 (lower index), left -> toward 120
+        return -1 if right else 1
     return 0
 
 # ---------- MQTT ----------
@@ -163,6 +162,27 @@ last_report = time.ticks_ms()
 
 def on_msg(topic, msg):
     global last_msg_ms, min_skew, lag_ms, stale_count, profile
+
+    # Recording status from the laptop: just print it
+    if topic == b"gripper/rec":
+        try:
+            s = json.loads(msg)
+            state = s.get("state")
+            ep = s.get("ep", "")
+            if state == "starting":
+                print("REC: STARTING...")
+            elif state == "recording":
+                print("REC: RECORDING ->", ep)
+            elif state == "stopped":
+                print("REC: STOPPED (saved %s)" % ep)
+                if s.get("info"):
+                    print("LATENCY:", s["info"])
+            elif state == "failed":
+                print("REC: FAILED (%s)" % s.get("err", ""))
+        except Exception as e:
+            print("bad rec msg:", e)
+        return
+
     try:
         c = json.loads(msg)
         if "t" in c:
@@ -184,7 +204,7 @@ def on_msg(topic, msg):
         a = int(c.get("a", 0))
         b = int(c.get("b", 0))
         new = profile
-        if b:                              # B wins if both are pressed
+        if b:
             new = "B"
         elif a:
             new = "A"
@@ -198,22 +218,24 @@ def on_msg(topic, msg):
 client = MQTTClient("gripper-esp32", BROKER_IP, keepalive=30)
 client.set_callback(on_msg)
 client.connect()
-try:                                       # send small packets immediately (lower latency)
+try:
     import socket
     client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 except Exception as e:
     print("TCP_NODELAY not set:", e)
 client.subscribe(b"gripper/cmd")
+client.subscribe(b"gripper/rec")
 print("MQTT OK")
 
 # ---------- Main loop ----------
 period_ms = 1000 // LOOP_HZ
-smooth = [0.0] * len(IDS)          # filtered 0..1 amounts
+smooth = [0.0] * len(IDS)
 last_goals = list(zero_goals)
-last_cfg = (200, 30)               # (speed, acc) last sent
+last_cfg = (200, 30)
 last_tx_ms = time.ticks_ms()
 last_loop = time.ticks_ms()
 last_ping = time.ticks_ms()
+last_state = time.ticks_ms()
 stalled = True
 rearm_at = None
 was_active = False
@@ -236,14 +258,14 @@ try:
                 reset()
 
         try:
-            for _ in range(50):          # drain queue; the newest message wins
+            for _ in range(50):
                 client.check_msg()
         except OSError:
             print("MQTT connection lost - resetting")
             send_goals(zero_goals, prof["return"], prof["acc"])
             reset()
 
-        prof = PROFILES[profile]         # profile may have changed from a message
+        prof = PROFILES[profile]
 
         alive = time.ticks_diff(start, last_msg_ms) <= TIMEOUT_MS
         if not alive:
@@ -263,11 +285,11 @@ try:
         if active:
             target = amounts()
             speed = prof["track"]
-            alpha = dt_ms / (SMOOTH_TAU_MS + dt_ms)     # time-based filter
+            alpha = dt_ms / (SMOOTH_TAU_MS + dt_ms)
             for i in range(len(IDS)):
                 smooth[i] += alpha * (target[i] - smooth[i])
         else:
-            smooth = [0.0] * len(IDS)    # link stalled: back to zero
+            smooth = [0.0] * len(IDS)
             speed = prof["return"]
         acc = prof["acc"]
 
@@ -279,7 +301,7 @@ try:
             last_goals, last_cfg = goals, (speed, acc)
             last_tx_ms = start
 
-        # Thumb: flick left/right steps between fixed positions; ends do nothing
+        # Thumb: flick steps between fixed positions; ends do nothing
         if active:
             step = thumb_flick(inputs["x"])
             if step:
@@ -292,7 +314,20 @@ try:
             thumb_deg += clamp(goal_deg - thumb_deg, -max_move, max_move)
             thumb.angle(thumb_deg)
         else:
-            flick_armed = False          # stick must return near center before a flick counts
+            flick_armed = False
+
+        # Publish actual servo state for the logger
+        if time.ticks_diff(start, last_state) >= STATE_MS:
+            last_state = start
+            try:
+                client.publish(b"gripper/state", json.dumps({
+                    "t": time.ticks_ms(),
+                    "pos": [bus.read_pos(s) for s in IDS],
+                    "goal": last_goals,
+                    "thumb": round(thumb_deg, 1),
+                    "prof": profile}))
+            except OSError:
+                pass
 
         if time.ticks_diff(start, last_report) >= 2000:
             last_report = start
