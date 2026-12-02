@@ -14,8 +14,8 @@ from umqtt.simple import MQTTClient
 from sts import STSBus, SYNC_WRITE, BROADCAST, REG_ACC
 
 # ================= CONFIG =================
-SSID, PASSWORD = "Tufts_Wireless", ""
-BROKER_IP = "10.243.86.150"
+SSID, PASSWORD = "WIFI_NETWORK", "PASSWORD"
+BROKER_IP = "YOUR_IP_ADDRESS"
 
 IDS = [1, 2, 3]                    # 1 = joystick down, 2 = trigger, 3 = squeeze
 LIMIT_DEG = {1: 250, 2: 250, 3: 250}
