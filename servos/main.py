@@ -167,7 +167,13 @@ def on_msg(topic, msg):
 client = MQTTClient("gripper-esp32", BROKER_IP, keepalive=30)
 client.set_callback(on_msg)
 client.connect()
+try:
+    import socket
+    client.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+except Exception as e:
+    print("TCP_NODELAY not set:", e)
 client.subscribe(b"gripper/cmd")
+client.subscribe(b"gripper/rec")
 print("MQTT OK")
 
 # ---------- Main loop ----------
