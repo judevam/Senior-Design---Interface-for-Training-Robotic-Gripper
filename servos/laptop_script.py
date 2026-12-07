@@ -1,7 +1,5 @@
-import time, json, os, socket, threading, csv
-import numpy as np
-import cv2
-import pyrealsense2 as rs
+
+import time, json, socket
 import xrobotoolkit_sdk as xrt
 import paho.mqtt.client as mqtt
 
@@ -311,7 +309,6 @@ try:
     client.socket().setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 except Exception as e:
     print("TCP_NODELAY not set:", e)
-client.subscribe("gripper/state")
 client.loop_start()
 
 def stamp():
@@ -331,40 +328,12 @@ try:
         r = xrt.get_right_trigger()
         g = squeeze_fn()
         x, y = xrt.get_right_axis()
-        a = int(bool(xrt.get_A_button()))
-        b = int(bool(xrt.get_B_button()))
-        sent_t = stamp()
+        t = int(time.monotonic() * 1000) & 0x3FFFFFFF
         client.publish("gripper/cmd",
-                       json.dumps({"r": r, "g": g, "y": y, "x": x, "a": a, "b": b, "t": sent_t}))
-
-        rec.row("control", [t_ns, xrt.get_time_stamp_ns(), r, g, x, y, a, b,
-                            *xrt.get_right_controller_pose(), *xrt.get_headset_pose(), sent_t])
-
-        press = bool(toggle_fn())
-        if press and not was_press:               # rising edge only
-            if want_rec.is_set():
-                want_rec.clear()
-                print("Stopping...")
-            else:
-                want_rec.set()
-                print("Starting camera...")
-                rec_status("starting")
-        was_press = press
-
-        next_t += period
-        delay = next_t - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        else:
-            next_t = time.monotonic()
-except KeyboardInterrupt:
-    pass
+                       json.dumps({"r": r, "g": g, "y": y, "x": x, "t": t}))
+        time.sleep(1/30)
 finally:
     client.publish("gripper/cmd",
-                   json.dumps({"r": 0, "g": 0, "y": 0, "x": 0, "a": 0, "b": 0, "t": stamp()}))
-    want_rec.clear()
-    stop_evt.set()
-    cam_thread.join(15)            # wait so the recording file finishes writing
-    time.sleep(0.2)                # let the final status message go out
-    client.loop_stop()
+                   json.dumps({"r": 0, "g": 0, "y": 0, "x": 0,
+                               "t": int(time.monotonic() * 1000) & 0x3FFFFFFF}))
     xrt.close()
