@@ -186,4 +186,179 @@ class Recorder:
             if SAVE_DEPTH_PNG:
                 fname = "%06d.png" % frame_no
                 cv2.imwrite(os.path.join(self.dir, "depth_" + self.ts, fname), depth,
-                            [cv2.IM
+                            [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            if self.video:
+                self.video.write(color)
+            self.writers["camera"].writerow(
+                [frame_no, "%.3f" % d_ts, "%.3f" % c_ts, arrival, fname])
+
+rec = Recorder()
+want_rec = threading.Event()      # set = the user wants an episode recording
+stop_evt = threading.Event()
+
+def rec_status(state, ep="", err="", info=""):
+    """Tell the ESP32 (and so the Thonny shell) what the recorder is doing."""
+    try:
+        client.publish("gripper/rec",
+                       json.dumps({"state": state, "ep": ep, "err": err, "info": info}))
+    except Exception:
+        pass
+
+def camera_loop():
+    align = rs.align(rs.stream.color)
+    while not stop_evt.is_set():
+        if not want_rec.is_set():
+            time.sleep(0.05)
+            continue
+        ts = time.strftime(TS_FORMAT)
+        ep_name = "ep_" + ts
+        ep_dir = os.path.join(OUT_DIR, ep_name)
+        pipe = rs.pipeline()
+        started = False
+        ok = False
+        try:
+            os.makedirs(ep_dir, exist_ok=True)
+            cfg = rs.config()
+            cfg.enable_stream(rs.stream.color, CAM_W, CAM_H, rs.format.bgr8, CAM_FPS)
+            cfg.enable_stream(rs.stream.depth, CAM_W, CAM_H, rs.format.z16, CAM_FPS)
+            if SAVE_BAG:
+                cfg.enable_record_to_file(os.path.join(ep_dir, "realsense_%s.db3" % ts))
+            profile = pipe.start(cfg)
+            started = True
+            for s in profile.get_device().query_sensors():
+                if s.supports(rs.option.global_time_enabled):
+                    s.set_option(rs.option.global_time_enabled, 1)
+            depth_scale = profile.get_device().first_depth_sensor().get_depth_scale()
+
+            pipe.wait_for_frames(5000)            # wait for the first frame, then go live
+            rec.begin(ts, depth_scale)
+            print("Recording to", rec.dir)
+            rec_status("recording", ep_name)
+
+            while want_rec.is_set() and not stop_evt.is_set():
+                try:
+                    frames = pipe.wait_for_frames(2000)
+                except RuntimeError:
+                    continue
+                arrival = time.time_ns()
+                frames = align.process(frames)
+                c, d = frames.get_color_frame(), frames.get_depth_frame()
+                if not c or not d:
+                    continue
+                rec.frame(np.asanyarray(c.get_data()), np.asanyarray(d.get_data()),
+                          d.get_frame_number(), d.get_timestamp(), c.get_timestamp(), arrival)
+            ok = True
+        except Exception as e:
+            print("Camera error:", e)
+            rec_status("failed", ep_name, str(e)[:60])
+            want_rec.clear()
+        finally:
+            if rec.active:
+                rec.end()
+            if started:
+                try:
+                    pipe.stop()                    # finalizes the recording file
+                except Exception as e:
+                    print("pipe.stop error:", e)
+            if ok:
+                print("Episode saved:", ep_dir)
+                info = ""
+                if RUN_LATENCY:
+                    try:
+                        rows, info = analyze_episode(ep_dir, ts)
+                        print("Latency:", info)
+                        if rows:
+                            print("  saved latency_%s.csv and updated latency_summary.csv" % ts)
+                    except Exception as e:
+                        info = "analysis failed"
+                        print("Latency analysis error:", e)
+                rec_status("stopped", ep_name, info=info)
+            else:
+                try:
+                    os.rmdir(ep_dir)               # remove the folder if nothing was written
+                except OSError:
+                    pass
+
+def on_state(client, userdata, msg):
+    try:
+        d = json.loads(msg.payload)
+        pos = d.get("pos", [None] * 3)
+        goal = d.get("goal", [None] * 3)
+        rec.row("state", [time.time_ns(), d.get("t"), *pos, *goal,
+                          d.get("thumb"), d.get("prof")])
+    except Exception as e:
+        print("bad state msg:", e)
+
+SQUEEZE_NAMES = ["get_right_squeeze", "get_right_grip", "get_right_grip_value"]
+squeeze_fn = next((getattr(xrt, n) for n in SQUEEZE_NAMES if hasattr(xrt, n)), None)
+if squeeze_fn is None:
+    raise SystemExit("No squeeze/grip function found.")
+toggle_fn = getattr(xrt, TOGGLE)
+
+try:
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+except AttributeError:
+    client = mqtt.Client()
+client.on_message = on_state
+client.connect("localhost", 1883)
+try:
+    client.socket().setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+except Exception as e:
+    print("TCP_NODELAY not set:", e)
+client.subscribe("gripper/state")
+client.loop_start()
+
+def stamp():
+    return int(time.monotonic() * 1000) & 0x3FFFFFFF
+
+xrt.init()
+cam_thread = threading.Thread(target=camera_loop)
+cam_thread.start()
+print("Ready. Click the right joystick to start/stop an episode. Ctrl+C to quit.")
+
+period = 1 / SEND_HZ
+next_t = time.monotonic()
+was_press = False
+try:
+    while True:
+        t_ns = time.time_ns()
+        r = xrt.get_right_trigger()
+        g = squeeze_fn()
+        x, y = xrt.get_right_axis()
+        a = int(bool(xrt.get_A_button()))
+        b = int(bool(xrt.get_B_button()))
+        sent_t = stamp()
+        client.publish("gripper/cmd",
+                       json.dumps({"r": r, "g": g, "y": y, "x": x, "a": a, "b": b, "t": sent_t}))
+
+        rec.row("control", [t_ns, xrt.get_time_stamp_ns(), r, g, x, y, a, b,
+                            *xrt.get_right_controller_pose(), *xrt.get_headset_pose(), sent_t])
+
+        press = bool(toggle_fn())
+        if press and not was_press:               # rising edge only
+            if want_rec.is_set():
+                want_rec.clear()
+                print("Stopping...")
+            else:
+                want_rec.set()
+                print("Starting camera...")
+                rec_status("starting")
+        was_press = press
+
+        next_t += period
+        delay = next_t - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            next_t = time.monotonic()
+except KeyboardInterrupt:
+    pass
+finally:
+    client.publish("gripper/cmd",
+                   json.dumps({"r": 0, "g": 0, "y": 0, "x": 0, "a": 0, "b": 0, "t": stamp()}))
+    want_rec.clear()
+    stop_evt.set()
+    cam_thread.join(15)            # wait so the recording file finishes writing
+    time.sleep(0.2)                # let the final status message go out
+    client.loop_stop()
+    xrt.close()
