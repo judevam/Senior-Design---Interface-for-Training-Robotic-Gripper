@@ -14,6 +14,14 @@ PICO controller -> (Wi-Fi) -> PC Service -> laptop_script.py -> MQTT -> ESP32 ->
 
 All telemetry is timestamped on the laptop's clock, so controller data, servo data and camera frames can be aligned afterwards.
 
+**Quick start (after everything is installed)**
+1. Start Mosquitto on the host, and `runService.sh` in a container terminal.
+2. Connect the headset app to the laptop's IP (Send on) and wake the right controller.
+3. Power the ESP32 (running `gripper_main.py`) and wait for `MQTT OK`.
+4. Plug the RealSense into a USB 3 port.
+5. In a container terminal: `python ~/PATH_TO_laptop_script.py --task "description"`.
+6. Press **B** on the right controller to start/stop recording, **A** to switch speed.
+
 ---
 
 ## 1. Prerequisites & Software Installation
@@ -25,6 +33,7 @@ All telemetry is timestamped on the laptop's clock, so controller data, servo da
 ### XR Robotics Repositories
 Install the following from the official [XR-Robotics GitHub organization](https://github.com/XR-Robotics) on your host machine/container and PICO 4 Ultra:
 1. **Host PC Service & SDK:** `roboticsservice` and the Python SDK from [XRoboToolkit-PC-Service](https://github.com/XR-Robotics/XRoboToolkit-PC-Service) and [XRoboToolkit-PC-Service-Pybind](https://github.com/XR-Robotics/XRoboToolkit-PC-Service-Pybind).
+   - In a minimal Ubuntu container, install `xdg-utils` first (`sudo apt install -y xdg-utils`), or the `.deb` post-install step fails with `Could not find xdg-icon-resource`. Then run `sudo dpkg --configure -a`.
 2. **PICO 4 VR Application:** the XR Robotics APK from [XRoboToolkit-Unity-Client](https://github.com/XR-Robotics/XRoboToolkit-Unity-Client).
 3. **Microcontroller IDE:** [Thonny](https://thonny.org/) on the host, to flash and run MicroPython on the Cytron Robo ESP32.
 
@@ -57,7 +66,7 @@ sudo systemctl enable --now mosquitto
 ss -tlnp | grep 1883                      # should show 0.0.0.0:1883
 ```
 
-Open the firewall if one is active (for example `sudo ufw allow 1883/tcp`, plus the PC Service port shown by `ss -tlnp | grep RoboticsService`).
+Open the firewall if one is active (for example `sudo ufw allow 1883/tcp`, plus the PC Service port shown by `ss -tlnp | grep RoboticsService`). A system upgrade can reset the Mosquitto config, so recheck it if the ESP32 suddenly cannot connect.
 
 > `allow_anonymous true` is fine on a private router or phone hotspot, but anyone on a shared network could publish to your broker. Use a private network whenever the servos are powered.
 
@@ -67,8 +76,12 @@ Open the firewall if one is active (for example `sudo ufw allow 1883/tcp`, plus 
    echo 'SUBSYSTEMS=="usb", ATTRS{idVendor}=="8086", MODE="0666"' | sudo tee /etc/udev/rules.d/99-realsense.rules
    sudo udevadm control --reload-rules && sudo udevadm trigger
    ```
+   (Installing the AUR `librealsense` package is not required, and its build can fail on a firmware download.)
 2. **Container:** `sudo apt install -y libusb-1.0-0` (the `pyrealsense2` wheel bundles the rest).
-3. Plug the camera into a **USB 3** port, then confirm with `lsusb -t` (it should show `5000M`).
+3. Plug the camera into a **USB 3** port, then confirm with `lsusb -t` (it should show `5000M`). If you need more reach, use an **active** USB 3 extension cable; long passive cables are unreliable.
+
+### ESP32 MicroPython libraries
+In Thonny, set the interpreter to *MicroPython (ESP32)* and install the MQTT library on the board: *Tools -> Manage packages -> `micropython-umqtt.simple`*. A freshly flashed board does not have it.
 
 ---
 
@@ -90,11 +103,13 @@ Leave it running.
 ```bash
 distrobox enter xr
 source ~/xr310/bin/activate.fish
-python ~/PATH_TO_laptop_script.py
+python ~/PATH_TO_laptop_script.py --task "pick up the cube"
 ```
-*(Replace `~/PATH_TO_laptop_script.py` with the real path. `activate.fish` is for the Fish shell; bash users use `activate`.)*
+*(Replace `~/PATH_TO_laptop_script.py` with the real path. `activate.fish` is for the Fish shell; bash users use `activate`. `--task` is optional and is saved in each episode's metadata.)*
 
-You should see `Ready. Click the right joystick to start/stop an episode.`
+You should see: `Ready. Press B (right controller) to start/stop an episode, A to toggle slow/fast.`
+
+> **Never run `laptop_script.py` from Thonny's Run button.** Thonny sends the open tab to the ESP32's MicroPython, which fails with `SyntaxError: *x must be assignment target` (and cannot run `termios`, `numpy`, etc.). Run it only from the container terminal.
 
 ### Optional diagnostics terminal
 ```bash
@@ -131,20 +146,40 @@ Before teleoperating, tension the tendon cables and record each servo's resting 
 2. Run `spool_adjust.py` to adjust the spools until there is no slack in the string, with the fingers at their natural resting position.
 3. Run `set_zero.py` to save the current servo positions as the zero position. This writes a `zero.json` file on the ESP32.
 
-**Travel limit:** each servo moves from its zero position up to `LIMIT_DEG` (250° by default). Position mode cannot cross the encoder's 0/4095 seam, so `zero + travel` must stay at or below 4095. For 250° (about 2844 steps) that means each zero must be **1251 or lower**. `main.py` prints an error and stops if this is violated. If you change `LIMIT_DEG`, change it in `set_zero.py` too, so its warning stays correct.
+**Travel limit:** each servo moves from its zero position up to `LIMIT_DEG` (250 degrees by default in `gripper_main.py`). Position mode cannot cross the encoder's 0/4095 seam, so `zero + travel` must stay at or below 4095:
+
+```
+maximum zero (steps) = 4095 - LIMIT_DEG * 4096 / 360
+```
+
+| `LIMIT_DEG` | Each zero must be at or below |
+| :--- | :--- |
+| 250 (default) | 1251 |
+| 300 | 682 |
+
+`gripper_main.py` prints an error and stops if this is violated. If you change `LIMIT_DEG`, change it in `set_zero.py` too, so its warning stays correct. Re-run `set_zero.py` whenever a hub or cable is remounted or re-tensioned; the saved zeros describe the encoder position, so they stay valid on a replacement ESP32 as long as the servos are untouched.
 
 ---
 
 ## 5. ESP32 Firmware Setup & Execution
 
-1. In **Thonny**, set the interpreter to *MicroPython (ESP32)*.
-2. Make sure these files are on the ESP32: `main.py`, `sts.py` (the STS3215 bus-servo driver), and `zero.json`.
-3. Edit the configuration at the top of `main.py`:
+The ESP32 program is `gripper_main.py`. These files must be on the board: `gripper_main.py`, `sts.py` (the STS3215 bus-servo driver) and `zero.json`.
+
+1. In **Thonny**, set the interpreter to *MicroPython (ESP32)* (shown in the bottom-right corner).
+2. Edit the configuration at the top of `gripper_main.py`:
    - `SSID`: your Wi-Fi network name (2.4 GHz, same network as the laptop and PICO)
    - `PASSWORD`: your Wi-Fi password (**do not commit real credentials to GitHub**)
    - `BROKER_IP`: your host laptop's IP address
-4. Run `main.py` (F5). The shell should print `Servo 1/2/3 OK`, `Wi-Fi OK`, and `MQTT OK`.
-5. To run untethered, save `main.py` (and `sts.py`, `zero.json`) to the board (*File -> Save as -> MicroPython device*) so it runs on boot.
+3. Open `gripper_main.py` and press **Run** (F5). The shell should print `Servo 1/2/3 OK`, `Wi-Fi OK`, and `MQTT OK`.
+
+### Development vs. untethered use
+- **While developing:** keep `main.py` on the board **empty**. A non-empty `main.py` runs on every boot (and Thonny reboots the board before each Run), which blocks your other scripts. To get the prompt back from a running program, press Stop or Ctrl+C.
+- **Untethered:** put a single line in `main.py`:
+  ```python
+  import gripper_main
+  ```
+  The program then starts on power-up. The ESP32 already talks to the laptop over Wi-Fi, so recording works the same untethered. Differences: it needs its own power, the `REC:` lines in Thonny are not visible (use the laptop terminal), and `BROKER_IP` is fixed in the file, so the laptop needs a stable IP (a phone hotspot or router with a reserved address).
+- Start Mosquitto and the laptop script before powering the ESP32. If the broker is down, the ESP32 resets in a loop until it is up.
 
 **Failsafe:** if the laptop script stops or the link stalls (about 0.8 s without fresh messages), the servos return to their zero positions.
 
@@ -152,21 +187,27 @@ Before teleoperating, tension the tendon cables and record each servo's resting 
 
 ## 6. How to Use & Controller Mapping
 
-Triggers and the joystick map **analog inputs directly to absolute servo positions**: how far you press sets how far the finger retracts. The thumb swivel uses fixed preset positions.
+Triggers and the joystick map **analog inputs directly to absolute servo positions**: how far you press sets how far the finger retracts. The thumb swivel uses fixed preset positions. A and B are on the **right** controller.
 
 | PICO 4 Controller Input | Gripper Action | Behavior |
 | :--- | :--- | :--- |
-| **Joystick (pull down)** | **Servo 1 (thumb flexion)** | Position follows how far you pull; release to return to rest. Pushing up does nothing. |
-| **Joystick (left / right flick)** | **Thumb swivel (micro servo, D19)** | Each flick steps through three presets: 60, 90 (center), 120. Flicking right moves toward 60, left toward 120. Flicking past an end does nothing. The stick must return to center before the next flick counts. |
+| **Joystick (push up)** | **Servo 1 (thumb flexion)** | Position follows how far you push; release to return to rest. Pulling down does nothing. |
+| **Joystick (left / right flick)** | **Thumb swivel (micro servo, D19)** | Each flick steps through three presets: 60, 87 (center, start), 110. Flicking right moves toward 60, left toward 110. Flicking past an end does nothing. The stick must return to center before the next flick counts. |
 | **Index trigger** | **Servo 2 (index finger flexion)** | Squeeze proportionally to retract; release to extend. |
 | **Grip (middle finger)** | **Servo 3 (third finger flexion)** | Squeeze proportionally to retract; release to extend. |
-| **Button A** | **Slow speed profile** (default) | Track 1600, return 1400, ACC 150. |
-| **Button B** | **Fast speed profile** | Track 4000, return 2000, ACC 254. |
-| **Joystick click (press down)** | **Start / stop recording** | See section 7. |
+| **Button A** | **Toggle speed profile** | Each new press switches between **slow** (default at startup) and **fast**. |
+| **Button B** | **Start / stop recording** | See section 7. |
 
-The selected speed profile stays active until you press the other button. If both are pressed, B wins.
+Speed profiles:
 
-Tunable settings (top of `main.py`): `LIMIT_DEG`, `PROFILES`, `THUMB_POSITIONS`, `THUMB_FLIP` (swap flick direction), `SIGN` (flip a servo's direction), `SMOOTH_TAU_MS`, `STATE_MS`.
+| Profile | Track speed | Return speed | ACC |
+| :--- | :--- | :--- | :--- |
+| slow (default) | 1600 | 1400 | 150 |
+| fast | 4000 | 2000 | 254 |
+
+The active profile stays until you press A again, and the Thonny shell prints `SPEED PROFILE: ...` on every switch.
+
+Tunable settings (top of `gripper_main.py`): `LIMIT_DEG`, `PROFILES`, `THUMB_POSITIONS`, `THUMB_FLIP` (swap flick direction), `SIGN` (flip a servo's direction), `SMOOTH_TAU_MS`, `STATE_MS`. If pushing the stick up does the wrong thing on your controller, flip the sign of `inputs["y"]` in `amounts()`.
 
 > Test with the spools unloaded first. Servos run from the 12 V supply; the thumb micro servo needs its own 5 V supply with a common ground to the ESP32.
 
@@ -174,14 +215,16 @@ Tunable settings (top of `main.py`): `LIMIT_DEG`, `PROFILES`, `THUMB_POSITIONS`,
 
 ## 7. Recording Data
 
-Recording is built into `laptop_script.py`. Start the scripts as above, then:
+Recording is controlled entirely by `laptop_script.py` on the laptop; the ESP32 only prints the status it receives.
 
-1. **Click the right joystick** (press it straight down). The laptop prints `Starting camera...`, then after 1-2 seconds `Recording to ...`. The Thonny shell shows `REC: STARTING...` then `REC: RECORDING -> ep_<date>_<time>`.
-2. **Wait for the "RECORDING" message before moving.** Anything earlier is not saved.
+1. **Press B** on the right controller. The laptop prints `B pressed: starting camera...`, then after 1-2 seconds `Recording to ...`.
+2. **Wait for `Recording to ...` before moving.** Anything earlier is not saved.
 3. Teleoperate as normal.
-4. **Click the joystick again** to stop. The laptop prints `Episode saved: ...` and the latency summary; Thonny shows `REC: STOPPED` and a `LATENCY:` line.
+4. **Press B again** to stop. The laptop prints `Episode saved: ...`, the latency summary, and the alignment result.
 
-Stop the script with **Ctrl+C** and let it finish (up to 15 s) so the RealSense file closes properly.
+Presses within 1.5 s of the last toggle are ignored. With the ESP32 connected by USB, the Thonny shell also shows `REC: STARTING...`, `REC: RECORDING -> ep_<ts>`, `REC: STOPPED ...` and a `LATENCY:` line. Stop the script with **Ctrl+C** and let it finish (up to 15 s) so the RealSense file closes properly.
+
+Requirements while recording: the ESP32 is running and connected to the broker (otherwise `state_<ts>.csv` is empty and the latency/aligned files cannot be produced), and the RealSense is plugged into the laptop.
 
 ### Output layout
 Each episode is saved in `~/episodes/ep_YYYY-MM-DD_HH-MM-SS/`, and every file inside carries the same timestamp:
@@ -189,15 +232,18 @@ Each episode is saved in `~/episodes/ep_YYYY-MM-DD_HH-MM-SS/`, and every file in
 | File | Contents |
 | :--- | :--- |
 | `control_<ts>.csv` | ~60 Hz: trigger, grip, joystick axes, A/B buttons, controller 6DoF pose, headset pose, SDK timestamp, laptop timestamp |
-| `state_<ts>.csv` | ~20 Hz from the ESP32: actual servo positions, commanded goals, thumb angle, speed profile |
+| `state_<ts>.csv` | ~20 Hz from the ESP32: actual servo positions, commanded goals, thumb angle, speed profile (`slow`/`fast`) |
 | `camera_<ts>.csv` | per-frame RealSense timestamps (camera clock and laptop arrival time) and the depth filename |
+| `aligned_<ts>.csv` | one row per camera frame: controller, inputs, servo positions and goals interpolated to the frame time, plus `video_frame` (index into the mp4) and the depth filename |
 | `camera_<ts>.mp4` | color video |
 | `depth_<ts>/` | 16-bit depth PNGs aligned to color; meters = pixel value x `depth_scale` (stored in the meta file) |
 | `realsense_<ts>.db3` | raw color + depth recording (RealSense ROS2/rosbag2 format; open with `realsense-viewer` or `pyrealsense2`) |
 | `latency_<ts>.csv` | controller-to-servo latency for this episode (section 8) |
-| `meta_<ts>.json` | clock definitions, depth scale, resolution, start time |
+| `meta_<ts>.json` | task text, clock definitions, depth scale, resolution, column notes, start time |
 
 `~/episodes/latency_summary.csv` appends the latency rows of every episode, with episode name, date and time columns (turn off with `WRITE_SUMMARY = False`).
+
+Settings at the top of `laptop_script.py`: `TOGGLE` (which button records), `SAVE_BAG`, `SAVE_MP4`, `SAVE_DEPTH_PNG`, `RUN_LATENCY`, `RUN_ALIGN`, `TS_FORMAT`.
 
 ### Timestamps and alignment
 - Controller, command and servo-state timestamps use the laptop's `time.time_ns()` (Unix epoch).
@@ -206,14 +252,13 @@ Each episode is saved in `~/episodes/ep_YYYY-MM-DD_HH-MM-SS/`, and every file in
 
 ### Camera and disk notes
 - Default stream is 640x480 at 30 fps. The raw `.db3` recording is large (on the order of GB per minute); check free space with `df -h`.
-- Set `SAVE_BAG`, `SAVE_MP4` or `SAVE_DEPTH_PNG` to `False` at the top of `laptop_script.py` to save space.
-- Check `camera_<ts>.csv`: frame numbers should rise by 1 per row; gaps mean dropped frames in the PNG/mp4 outputs.
+- Check `camera_<ts>.csv`: frame numbers should rise by 1 per row; gaps mean dropped frames in the PNG/mp4 outputs (the alignment step prints a warning).
 
 ---
 
 ## 8. Latency Measurement
 
-When an episode stops, the laptop script automatically measures, for each press of joystick-down, trigger, grip and each thumb flick:
+When an episode stops, the laptop script automatically measures, for each press of joystick-up, trigger, grip and each thumb flick:
 - **Controller input -> commanded servo goal** (communication and processing delay)
 - **Controller input -> servo actually moving** (adds servo acceleration)
 
@@ -226,26 +271,45 @@ Results go to `latency_<ts>.csv` in the episode folder (median, min, max and sam
 
 ---
 
-## 9. Known Limitations
+## 9. Notes for Data Users
 
-- **No raw controller IMU.** The SDK exposes 6DoF pose for the controllers; acceleration data exists only for body joints and motion trackers. Velocity can be derived from pose afterwards.
-- **Open-loop thumb:** the thumb micro servo reports no position, so its logged angle is the commanded one.
-- **Headset sleep** disrupts the connection (see section 3).
+- **Pose frame:** `ctrl_*` and `head_*` columns are the PICO tracking poses, `[x, y, z, qx, qy, qz, qw]`, in the headset's tracking frame. No offset to a fingertip or wrist frame has been applied. The quaternion order is assumed, not verified.
+- **Servo data:** `pos*` and `goal*` are raw servo steps (4096 per turn). Degrees from the zero position are `(pos - zero) / (4096 / 360) * sign`, using the zeros in `zero.json` and the `SIGN` setting. These are **spool angles**, not Dex3 joint angles: each tendon curls all joints of a finger at once. Keep a copy of `zero.json`, `LIMIT_DEG` and `SIGN` with the dataset; the current firmware does not publish them, so the `robot` field in the meta file stays empty.
+- **Timing:** servo state is stamped when it reaches the laptop, so it trails the real position by the Wi-Fi/MQTT delay (tens of ms). The aligned file uses the camera's capture timestamps.
+- **Button columns:** the `A` column records speed-profile toggles and the `B` column records the start/stop presses.
+- **Depth:** 16-bit PNGs (meters = pixel x `depth_scale`), aligned to color. The `.db3` holds the raw streams.
+- **Not recorded:** controller IMU, and the thumb swivel's actual position (only the commanded angle is logged).
 
 ---
 
-## 10. Troubleshooting
+## 10. Known Limitations
+
+- **No raw controller IMU.** The SDK exposes 6DoF pose for the controllers; acceleration data exists only for body joints and motion trackers. Velocity can be derived from pose afterwards.
+- **No controller haptics.** The SDK has no function for sending vibration to the headset. Feedback would need a vibration motor on the device itself, driven by the ESP32.
+- **Open-loop thumb swivel:** the micro servo reports no position, so its logged angle is the commanded one.
+- **Headset sleep** disrupts the connection (see section 3).
+- **The RealSense is USB-only** and must stay connected to the laptop.
+
+---
+
+## 11. Troubleshooting
 
 | Symptom | Likely cause / fix |
 | :--- | :--- |
 | `ConnectionRefusedError` in `laptop_script.py` | Mosquitto is not running: `sudo systemctl enable --now mosquitto`. |
 | `OSError: [Errno 104] ECONNRESET` on the ESP32 | Broker only listens on localhost. Check `ss -tlnp \| grep 1883` shows `0.0.0.0:1883`, the firewall allows 1883, and `BROKER_IP` matches the laptop's current IP. |
 | `Wi-Fi Internal State Error` on the ESP32 | Press EN to hard-reset; make sure the network is 2.4 GHz. |
+| `SyntaxError: *x must be assignment target` in Thonny | You ran `laptop_script.py` (or a copy of it) on the ESP32. Run the laptop script only in the container terminal; run `gripper_main.py` from Thonny. |
+| ESP32 keeps running a program and Thonny cannot run other scripts | A non-empty `main.py` runs on every boot. Empty `main.py` during development (section 5). |
+| `ImportError: no module named 'umqtt'` on the ESP32 | Install `micropython-umqtt.simple` from *Tools -> Manage packages*. |
+| `NO zero.json` or "travel crosses the 0/4095 wrap" | Run `set_zero.py`, or lower `LIMIT_DEG` / re-run `set_zero.py` at a lower zero (section 4). |
+| `Servo N NOT FOUND` | Check the servo bus 12 V supply, TX/RX wiring (pins 17 and 16), and servo IDs. |
+| Pressing B does nothing | Confirm the laptop script's `Ready.` line mentions B, wake the right controller (Home button), and check the SDK reports B with a short loop printing `xrt.get_B_button()`. |
 | PICO cannot connect to the PC Service | Same network? Correct IP? Firewall open for the PC Service port? Campus networks may block device-to-device traffic; use a phone hotspot or router. |
 | `device missing` in the service output | Headset went to sleep or Wi-Fi dropped; wake it and reconnect the app. |
 | All input values are zero | Controller asleep or untracked; press its Home button and keep it in view of the headset. |
 | `libusb-1.0.so.0` error from `pyrealsense2` | `sudo apt install -y libusb-1.0-0` in the container. |
-| `.bag` recording fails | The current `pyrealsense2` records `.db3` files; make sure the filename ends in `.db3`. |
-| `main.py` prints "travel crosses the 0/4095 wrap" | A zero position is too high for the configured `LIMIT_DEG`; re-run `set_zero.py` at a lower zero or lower `LIMIT_DEG`. |
+| RealSense recording fails to start | The current `pyrealsense2` records `.db3` files; make sure the filename ends in `.db3`. Check the camera is on USB 3 and the udev rule is installed. |
+| `distrobox enter` fails with `ptsname: Inappropriate ioctl for device` | Reboot after a system upgrade, then retry in a normal terminal window. |
 | Servos stutter / return to zero repeatedly | Watch the Thonny shell for `INACTIVE`, `lag`, or `stale dropped` lines (network lag). Use a dedicated router or hotspot. |
 | Servos stuck in wheel mode after an old test script | Run a position-mode script, or write register 33 = 0 on each servo. |
