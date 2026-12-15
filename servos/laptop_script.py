@@ -1,19 +1,27 @@
-import time, json, os, socket, threading, csv
+import argparse, os, time, json, socket, threading, csv
 import numpy as np
 import cv2
 import pyrealsense2 as rs
 import xrobotoolkit_sdk as xrt
 import paho.mqtt.client as mqtt
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--task", default="", help="task description saved with every episode")
+args = parser.parse_args()
+TASK = args.task
+
 SEND_HZ = 60
 OUT_DIR = os.path.expanduser("~/episodes")
-TOGGLE = "get_right_axis_click"        # click the right joystick to start/stop an episode
+TOGGLE = "get_B_button"                # right-controller B button starts/stops recording
+TOGGLE_COOLDOWN_S = 1.5                # ignore extra presses right after a toggle (camera startup)
 CAM_W, CAM_H, CAM_FPS = 640, 480, 30
 SAVE_BAG = True                        # full RealSense recording (.db3)
 SAVE_MP4 = True                        # color video
 SAVE_DEPTH_PNG = True                  # per-frame 16-bit depth images
 TS_FORMAT = "%Y-%m-%d_%H-%M-%S"        # timestamp used in every folder and file name
 RUN_LATENCY = True                     # analyze latency automatically when an episode stops
+WRITE_SUMMARY = True                   # also append every episode to ~/episodes/latency_summary.csv
+RUN_ALIGN = True                       # write aligned_<ts>.csv (one row per camera frame)
 
 CONTROL_HEADER = ["t_ns", "sdk_ts_ns", "trigger", "grip", "axis_x", "axis_y", "A", "B",
                   "ctrl_x", "ctrl_y", "ctrl_z", "ctrl_qx", "ctrl_qy", "ctrl_qz", "ctrl_qw",
@@ -26,6 +34,13 @@ CAMERA_HEADER = ["frame_no", "depth_cam_ts_ms", "color_cam_ts_ms", "host_arrival
 LATENCY_HEADER = ["input", "presses_found",
                   "goal_lag_median_ms", "goal_lag_min_ms", "goal_lag_max_ms", "goal_n",
                   "move_lag_median_ms", "move_lag_min_ms", "move_lag_max_ms", "move_n"]
+ALIGN_HEADER = ["video_frame", "frame_no", "t_ms", "t_rel_s", "depth_file",
+                "trigger", "grip", "axis_x", "axis_y", "A", "B",
+                "ctrl_x", "ctrl_y", "ctrl_z", "ctrl_qx", "ctrl_qy", "ctrl_qz", "ctrl_qw",
+                "head_x", "head_y", "head_z", "head_qx", "head_qy", "head_qz", "head_qw",
+                "pos1", "pos2", "pos3", "goal1", "goal2", "goal3", "thumb_deg", "profile"]
+
+robot_info = {}                        # calibration published by the ESP32 (gripper/info), if present
 
 # ---------------------------------------------------------------- latency analysis
 def _first_change(times, vals, t_on, thresh, window=2500):
@@ -104,14 +119,18 @@ def analyze_episode(ep_dir, ts):
         w.writerow(LATENCY_HEADER)
         w.writerows(out)
 
-    summary_path = os.path.join(OUT_DIR, "latency_summary.csv")
-    new = not os.path.exists(summary_path)
-    with open(summary_path, "a", newline="") as f:
-        w = csv.writer(f)
-        if new:
-            w.writerow(["episode"] + LATENCY_HEADER)
-        for row in out:
-            w.writerow(["ep_" + ts] + row)
+    if WRITE_SUMMARY:
+        summary_path = os.path.join(OUT_DIR, "latency_summary.csv")
+        new = not os.path.exists(summary_path)
+        t_struct = time.strptime(ts, TS_FORMAT)
+        date_str = time.strftime("%Y-%m-%d", t_struct)
+        time_str = time.strftime("%H:%M:%S", t_struct)
+        with open(summary_path, "a", newline="") as f:
+            w = csv.writer(f)
+            if new:
+                w.writerow(["episode", "date", "time"] + LATENCY_HEADER)
+            for row in out:
+                w.writerow(["ep_" + ts, date_str, time_str] + row)
 
     comb = out[-1]
     if comb[5]:
@@ -122,6 +141,68 @@ def analyze_episode(ep_dir, ts):
     else:
         short = "no presses detected (squeeze each input a few times)"
     return out, short
+
+# ---------------------------------------------------------------- alignment
+def _nearest(t, g):
+    i = np.clip(np.searchsorted(t, g), 1, len(t) - 1)
+    return np.where(g - t[i - 1] < t[i] - g, i - 1, i)
+
+def align_episode(ep_dir, ts):
+    """One row per camera frame: controller, inputs and servo data aligned to the frame time."""
+    def load(prefix):
+        with open(os.path.join(ep_dir, "%s_%s.csv" % (prefix, ts))) as f:
+            return list(csv.DictReader(f))
+    cam, ctrl, state = load("camera"), load("control"), load("state")
+    need = ("pos1", "pos2", "pos3", "goal1", "goal2", "goal3", "thumb_deg")
+    state = [r for r in state if all(r.get(k) not in ("", "None", None) for k in need)]
+    if len(cam) < 2 or len(ctrl) < 10 or len(state) < 3:
+        return 0, "not enough data to align (is the ESP32 running the new main.py?)"
+
+    def col(rows, key):
+        return np.array([float(r[key]) for r in rows])
+
+    g_all = col(cam, "depth_cam_ts_ms")                   # camera capture time, ms since epoch
+    frame_no = col(cam, "frame_no").astype(int)
+    gaps = int(np.sum(np.diff(frame_no) > 1))
+    tc = col(ctrl, "t_ns") / 1e6
+    tsx = col(state, "t_ns") / 1e6
+    lo, hi = max(tc[0], tsx[0]), min(tc[-1], tsx[-1])
+    keep = np.where((g_all >= lo) & (g_all <= hi))[0]
+    if len(keep) == 0:
+        return 0, "no camera frames overlap the controller/servo data"
+    g = g_all[keep]
+
+    lin_c = {k: np.interp(g, tc, col(ctrl, k)) for k in
+             ("trigger", "grip", "axis_x", "axis_y", "ctrl_x", "ctrl_y", "ctrl_z",
+              "head_x", "head_y", "head_z")}
+    nn_c = _nearest(tc, g)
+    near_c = {k: col(ctrl, k)[nn_c] for k in
+              ("A", "B", "ctrl_qx", "ctrl_qy", "ctrl_qz", "ctrl_qw",
+               "head_qx", "head_qy", "head_qz", "head_qw")}
+    lin_s = {k: np.interp(g, tsx, col(state, k)) for k in need}
+    prof = [state[j]["profile"] for j in _nearest(tsx, g)]
+
+    path = os.path.join(ep_dir, "aligned_%s.csv" % ts)
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(ALIGN_HEADER)
+        for n, i in enumerate(keep):
+            row = [int(i), int(frame_no[i]), "%.3f" % g[n], "%.4f" % ((g[n] - g[0]) / 1000.0),
+                   cam[i]["depth_file"]]
+            row += [lin_c[k][n] for k in ("trigger", "grip", "axis_x", "axis_y")]
+            row += [int(near_c["A"][n]), int(near_c["B"][n])]
+            row += [lin_c[k][n] for k in ("ctrl_x", "ctrl_y", "ctrl_z")]
+            row += [near_c[k][n] for k in ("ctrl_qx", "ctrl_qy", "ctrl_qz", "ctrl_qw")]
+            row += [lin_c[k][n] for k in ("head_x", "head_y", "head_z")]
+            row += [near_c[k][n] for k in ("head_qx", "head_qy", "head_qz", "head_qw")]
+            row += [lin_s[k][n] for k in ("pos1", "pos2", "pos3", "goal1", "goal2", "goal3",
+                                          "thumb_deg")]
+            row.append(prof[n])
+            w.writerow(row)
+    info = "%d frames -> aligned_%s.csv" % (len(keep), ts)
+    if gaps:
+        info += " (WARNING: %d gap(s) in camera frame numbers, frames were dropped)" % gaps
+    return len(keep), info
 
 # ---------------------------------------------------------------- recorder
 class Recorder:
@@ -149,7 +230,8 @@ class Recorder:
                                              cv2.VideoWriter_fourcc(*"mp4v"),
                                              CAM_FPS, (CAM_W, CAM_H))
             with open(os.path.join(self.dir, "meta_%s.json" % ts), "w") as f:
-                json.dump({"clock": "time.time_ns() on the laptop (Unix epoch)",
+                json.dump({"task": TASK,
+                           "clock": "time.time_ns() on the laptop (Unix epoch)",
                            "camera_ts": "RealSense global_time, ms since epoch",
                            "depth": "16-bit PNG in depth_<ts>/, aligned to color; "
                                     "meters = pixel * depth_scale",
@@ -158,8 +240,18 @@ class Recorder:
                                   "ROS2/rosbag2 format), open with realsense-viewer "
                                   "or pyrealsense2",
                            "latency": "latency_<ts>.csv: delay from controller input to "
-                                      "commanded servo goal / servo motion, +-50 ms "
-                                      "(state is logged at 20 Hz)",
+                                      "commanded servo goal / servo motion, +-50 ms",
+                           "aligned": "aligned_<ts>.csv: one row per camera frame; video_frame "
+                                      "= frame index in camera_<ts>.mp4; pose columns are "
+                                      "[x,y,z,qx,qy,qz,qw] in the PICO tracking frame (quaternion "
+                                      "order assumed, not verified); pos*/goal* are servo steps "
+                                      "(deg from zero = (pos - zero_steps) / steps_per_deg * sign)",
+                           "controls": "button A (right controller) toggles the slow/fast speed "
+                                       "profile; button B starts/stops recording, so B presses "
+                                       "appear in the B column; profile column = slow or fast",
+                           "state_timestamps": "servo state is stamped when it reaches the laptop, "
+                                               "so it trails the true position by the Wi-Fi/MQTT delay",
+                           "robot": robot_info,
                            "resolution": [CAM_W, CAM_H], "fps": CAM_FPS,
                            "start_ns": time.time_ns()}, f, indent=2)
             self.active = True
@@ -268,10 +360,17 @@ def camera_loop():
                         rows, info = analyze_episode(ep_dir, ts)
                         print("Latency:", info)
                         if rows:
-                            print("  saved latency_%s.csv and updated latency_summary.csv" % ts)
+                            print("  saved latency_%s.csv%s" % (
+                                ts, " and updated latency_summary.csv" if WRITE_SUMMARY else ""))
                     except Exception as e:
                         info = "analysis failed"
                         print("Latency analysis error:", e)
+                if RUN_ALIGN:
+                    try:
+                        n, ainfo = align_episode(ep_dir, ts)
+                        print("Aligned:", ainfo)
+                    except Exception as e:
+                        print("Alignment error:", e)
                 rec_status("stopped", ep_name, info=info)
             else:
                 try:
@@ -289,6 +388,12 @@ def on_state(client, userdata, msg):
     except Exception as e:
         print("bad state msg:", e)
 
+def on_info(client, userdata, msg):
+    try:
+        robot_info.update(json.loads(msg.payload))
+    except Exception as e:
+        print("bad info msg:", e)
+
 SQUEEZE_NAMES = ["get_right_squeeze", "get_right_grip", "get_right_grip_value"]
 squeeze_fn = next((getattr(xrt, n) for n in SQUEEZE_NAMES if hasattr(xrt, n)), None)
 if squeeze_fn is None:
@@ -300,12 +405,13 @@ try:
 except AttributeError:
     client = mqtt.Client()
 client.on_message = on_state
+client.message_callback_add("gripper/info", on_info)
 client.connect("localhost", 1883)
 try:
     client.socket().setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 except Exception as e:
     print("TCP_NODELAY not set:", e)
-client.subscribe("gripper/state")
+client.subscribe([("gripper/state", 0), ("gripper/info", 0)])
 client.loop_start()
 
 def stamp():
@@ -314,11 +420,22 @@ def stamp():
 xrt.init()
 cam_thread = threading.Thread(target=camera_loop)
 cam_thread.start()
-print("Ready. Click the right joystick to start/stop an episode. Ctrl+C to quit.")
+print("Task:", TASK if TASK else "(none; pass --task \"description\")")
+print("Ready. Press B (right controller) to start/stop an episode, A to toggle slow/fast. Ctrl+C to quit.")
+
+def toggle_recording():
+    if want_rec.is_set():
+        want_rec.clear()
+        print("B pressed: stopping...")
+    else:
+        want_rec.set()
+        print("B pressed: starting camera...")
+        rec_status("starting")
 
 period = 1 / SEND_HZ
 next_t = time.monotonic()
 was_press = False
+last_toggle = 0.0
 try:
     while True:
         t_ns = time.time_ns()
@@ -335,14 +452,10 @@ try:
                             *xrt.get_right_controller_pose(), *xrt.get_headset_pose(), sent_t])
 
         press = bool(toggle_fn())
-        if press and not was_press:               # rising edge only
-            if want_rec.is_set():
-                want_rec.clear()
-                print("Stopping...")
-            else:
-                want_rec.set()
-                print("Starting camera...")
-                rec_status("starting")
+        now = time.monotonic()
+        if press and not was_press and now - last_toggle >= TOGGLE_COOLDOWN_S:   # new press only
+            last_toggle = now
+            toggle_recording()
         was_press = press
 
         next_t += period
